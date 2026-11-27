@@ -44,6 +44,97 @@ goals so the practice survives goal refreshes and compaction.
 
 ## Surface Boundaries
 
+### Project-selected stdio tool router
+
+[`scripts/contextforge_project_router.py`](../scripts/contextforge_project_router.py)
+is a tools-only MCP SDK stdio client adapter for existing ContextForge virtual
+servers. It does not register services, create tokens, or replace the gateway.
+Install the tested SDK into the checkout's environment with
+`uv pip install --python .venv/bin/python 'mcp==1.28.0'`.
+
+Launch from a native MCP command/args entry:
+
+```sh
+/path/to/checkout/.venv/bin/python /path/to/checkout/scripts/contextforge_project_router.py --cwd /actual/project
+```
+
+Omit `--cwd` only when the harness launches stdio processes in the actual session
+directory. `--describe` prints the effective CWD, manifest root, selected servers
+and read-only utility restrictions without opening a network connection.
+
+Selection precedence (high to low):
+
+1. Trusted launch environment `CONTEXTFORGE_ROLE_SERVER=<canonical-server>` is
+   exclusive. It never reads baseline/project files or applies session service
+   overrides. Optional trusted `CONTEXTFORGE_ALLOW_WITH_ROLE=utility_server,...`
+   adds only tools explicitly annotated `readOnlyHint: true` from those utilities;
+   absent/false annotations exclude tools from both listing and calling. Project
+   `allow_with_role` fields have no authority. Canonical Noetic role names are
+   `noetic_phronesis_peer`, `noetic_plan_worker`, `noetic_impl_coder`,
+   `noetic_impl_qa`, `noetic_ep_auditor`, and `noetic_ep_audit_reviewer`, as named
+   by Noetic's deployment manifest; `noetic_state_worker_server` is its legacy
+   worker surface.
+2. `CONTEXTFORGE_PROJECT_SERVICES=a_server,b_server` replaces the selection;
+   `+a_server,-b_server` applies ordered deltas to the manifest-derived result.
+   An empty value selects no services; mixing replacement and delta entries
+   fails. Replacement overrides do not read lower-priority files.
+3. The primary checkout's `.contextforge.local.json` applies over its tracked
+   `.contextforge.json`. Each file accepts `{"services":["a_server"]}` for
+   replacement and/or top-level `{"add":["b_server"],"remove":["c_server"]}`
+   deltas. Deltas add first, then remove; nested `services: {add, remove}` is also
+   accepted. Linked worktrees, including detached ones and nested session
+   directories, use the primary checkout's manifests. Outside Git, the nearest
+   ancestor containing a manifest supplies project selection.
+   For linked worktrees whose primary checkout uses `git init --separate-git-dir`
+   rather than the standard `.git` directory, Git does not retain a reliable
+   primary-checkout backpointer; selection falls back to the current worktree.
+   Supply the primary checkout with `--cwd` when its manifests are required.
+4. `~/.config/contextforge/baseline.json` uses the same manifest shape. If absent,
+   defaults are `context7_local_server`, `mentality_server`,
+   `noetic_state_server`, and `web_search_server`. `--baseline <path>` supports
+   isolated testing and an explicitly managed alternative baseline.
+
+Transport uses `CONTEXTFORGE_BASE_URL` (default `http://127.0.0.1:4444`),
+`CONTEXTFORGE_BEARER_TOKEN`, optional `CONTEXTFORGE_CA_FILE`, and optionally
+`--token-file <existing-file>` (raw bearer or JSON `access_token`; environment
+bearer takes precedence). No admin credentials, login, token cache writes or
+token mint/revoke calls are used. Token-free gateway access also works where
+the gateway permits it. `CONTEXTFORGE_SERVER_IDS` accepts a trusted JSON
+name-to-ID object, bypassing `/servers` lookup for supplied names when a scoped
+token cannot list the registry. Otherwise lookup follows the registry's cursor
+pagination and matches canonical names exactly. URLs are
+`<base>/servers/<id>/mcp/` using SDK streamable HTTP sessions.
+
+Initialization opens no upstream connection. The first list or call snapshots
+all selected tool catalogs, following upstream pagination. Discovery is atomic:
+an unavailable selected service fails the request instead of silently dropping
+tools. Each upstream operation owns and closes its HTTP/MCP session; calls are
+not replayed automatically. Unique tool names are retained. Collisions receive
+`<server>__<tool>` aliases, with deterministic hash suffixes when needed to avoid
+existing names or exceed 64 characters. Arguments, request metadata, tool
+schemas/extensions, result content/structured content, and MCP errors are
+forwarded; the upstream SDK assigns its own JSON-RPC IDs. Only cataloged selected
+names can be called, including before a client has listed tools. Downstream
+pagination defaults to 100 tools (`--page-size`); catalog changes take effect
+after restarting the router. Prompts/resources and upstream server-initiated
+sampling/elicitation are outside this first-pass contract. Native checkout-bound
+Serena/CodeGraph remain independent and opt-in.
+
+Validation: `.venv/bin/python -m unittest discover -s tests -p
+test_contextforge_project_router.py -v` covers selection, linked/detached Git
+worktrees, role restrictions, collision aliases, pagination, forwarding and a
+real SDK stdio-to-HTTP exchange with exact error/metadata preservation and
+transport closure. These checks establish protocol behavior; native client
+wiring, deployment and independent acceptance belong to the integrating owner.
+
+Read-only live verification on 2026-11-26 used an injected bearer through the
+router subprocess against `http://127.0.0.1:4444`: the baseline exposed 55 tools
+over eight seven-tool pages; Context7 `resolve-library-id` returned a successful
+result. The `noetic_impl_qa` role exposed exactly its three manifest-listed tools
+despite a project/session request for the full Noetic server, and rejected a
+guessed `noetic-state-noetic-impl-wu-claim` with `-32602`. No native configs,
+registry records, persistent tokens or deployments were changed by these probes.
+
 All path work must name the exercised surface:
 
 - `legacy/live ContextForge read-only`: the active operator substrate. Use for
