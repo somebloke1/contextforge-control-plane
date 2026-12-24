@@ -13,10 +13,11 @@ import re
 import ssl
 import subprocess
 import sys
+import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import timedelta
-from typing import Any, AsyncIterator, Mapping
+from typing import Any, AsyncIterator, Iterable, Mapping
 from urllib.parse import quote
 
 import httpx
@@ -27,6 +28,35 @@ from mcp.server.stdio import stdio_server
 from mcp.shared.exceptions import McpError
 
 BASELINE = ("context7_local_server", "mentality_server", "noetic_state_server", "web_search_server")
+PROJECT_SCOPED_PREFIXES = ("serena_", "serena-", "codegraph_", "codegraph-")
+
+
+class ServiceNotFoundError(LookupError):
+    """Raised when a canonical ContextForge virtual server name is absent or ambiguous."""
+
+
+def is_project_scoped(service_name: str) -> bool:
+    return service_name.startswith(PROJECT_SCOPED_PREFIXES)
+
+
+def is_degradable_discovery_error(exc: BaseException) -> bool:
+    if isinstance(exc, BaseExceptionGroup):
+        return bool(exc.exceptions) and all(is_degradable_discovery_error(sub) for sub in exc.exceptions)
+    return isinstance(exc, (httpx.HTTPError, McpError, OSError, TimeoutError, ServiceNotFoundError))
+
+
+def _sanitize_error(exc: BaseException) -> str:
+    if isinstance(exc, BaseExceptionGroup):
+        parts = [_sanitize_error(sub) for sub in exc.exceptions]
+        text = "; ".join(p for p in parts if p)
+    else:
+        text = f"{type(exc).__name__}: {exc}"
+    text = re.sub(r"(?i)bearer\s+\S+", "Bearer <redacted>", text)
+    return text[:240]
+
+
+def _emit_warning(payload: Mapping[str, Any]) -> None:
+    print(json.dumps(payload, sort_keys=True), file=sys.stderr, flush=True)
 
 
 def names(value: Any) -> tuple[str, ...]:
@@ -44,7 +74,7 @@ def read_object(path: Path) -> dict[str, Any]:
     return value
 
 
-def project_root(cwd: Path) -> Path:
+def project_context(cwd: Path) -> tuple[Path, Path, bool]:
     cwd = cwd.expanduser().resolve(strict=True)
     if not cwd.is_dir():
         raise ValueError(f"project cwd is not a directory: {cwd}")
@@ -53,19 +83,25 @@ def project_root(cwd: Path) -> Path:
     }}
     try:
         result = subprocess.run(
-            ["git", "-C", str(cwd), "rev-parse", "--path-format=absolute", "--git-common-dir", "--show-toplevel"],
+            ["git", "-C", str(cwd), "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir", "--show-toplevel"],
             env=git_env, capture_output=True, text=True, timeout=10, check=False,
         )
     except FileNotFoundError:
         result = None
     if result is not None and result.returncode == 0:
-        common, top = result.stdout.strip().splitlines()
-        # Linked worktrees share the primary checkout's .git directory, even detached.
-        return Path(common).parent if Path(common).name == ".git" else Path(top)
+        git_dir, common, top = (Path(line).resolve() for line in result.stdout.strip().splitlines())
+        # Comparing --git-dir and --git-common-dir detects both standard and --separate-git-dir linked worktrees.
+        is_linked_worktree = git_dir != common
+        manifest_root = common.parent if common.name == ".git" else top
+        return manifest_root, top, is_linked_worktree
     for candidate in (cwd, *cwd.parents):
         if any((candidate / name).is_file() for name in (".contextforge.local.json", ".contextforge.json")):
-            return candidate
-    return cwd
+            return candidate, candidate, False
+    return cwd, cwd, False
+
+
+def project_root(cwd: Path) -> Path:
+    return project_context(cwd)[0]
 
 
 def apply_manifest(current: tuple[str, ...], document: Mapping[str, Any]) -> tuple[str, ...]:
@@ -86,29 +122,58 @@ class Selection:
     services: tuple[str, ...]
     readonly_services: frozenset[str] = frozenset()
     root: Path | None = None
+    blocked_project_scoped: tuple[str, ...] = ()
+    strict_discovery: bool = True
+    worktree_root: Path | None = None
 
 
 def select_services(cwd: Path, env: Mapping[str, str], baseline_path: Path) -> Selection:
     if "CONTEXTFORGE_ROLE_SERVER" in env:
         role = names([env["CONTEXTFORGE_ROLE_SERVER"].strip()])
         utilities = names([item.strip() for item in env.get("CONTEXTFORGE_ALLOW_WITH_ROLE", "").split(",") if item.strip()])
-        return Selection(tuple(dict.fromkeys((*role, *utilities))), frozenset(utilities) - set(role))
+        return Selection(tuple(dict.fromkeys((*role, *utilities))), frozenset(utilities) - set(role), strict_discovery=True)
     override = env.get("CONTEXTFORGE_PROJECT_SERVICES")
     tokens = [item.strip() for item in override.split(",") if item.strip()] if override is not None else []
     deltas = bool(tokens) and all(item[0] in "+-" for item in tokens)
     if override is not None and not deltas:
-        return Selection(names(tokens))
-    current = apply_manifest(BASELINE, read_object(baseline_path)) if baseline_path.exists() else BASELINE
-    root = project_root(cwd)
-    for filename in (".contextforge.json", ".contextforge.local.json"):
-        path = root / filename
-        if path.exists():
-            current = apply_manifest(current, read_object(path))
+        return Selection(names(tokens), strict_discovery=True)
+    base = apply_manifest(BASELINE, read_object(baseline_path)) if baseline_path.exists() else BASELINE
+    current = base
+    manifest_root, wt_root, is_linked = project_context(cwd)
+    blocked: tuple[str, ...] = ()
+    if is_linked:
+        primary_tracked = manifest_root / ".contextforge.json"
+        if primary_tracked.exists():
+            current = apply_manifest(current, read_object(primary_tracked))
+        if manifest_root != wt_root:
+            primary_local = manifest_root / ".contextforge.local.json"
+            if primary_local.exists():
+                current = apply_manifest(current, read_object(primary_local))
+        base_set = set(base)
+        blocked = tuple(name for name in current if is_project_scoped(name) and name not in base_set)
+        if blocked:
+            blocked_set = set(blocked)
+            current = tuple(name for name in current if name not in blocked_set)
+        wt_local = wt_root / ".contextforge.local.json"
+        if wt_local.exists():
+            current = apply_manifest(current, read_object(wt_local))
+    else:
+        for filename in (".contextforge.json", ".contextforge.local.json"):
+            path = manifest_root / filename
+            if path.exists():
+                current = apply_manifest(current, read_object(path))
     if deltas:
         for token in tokens:
             name = names([token[1:]])[0]
             current = tuple(item for item in current if item != name) if token[0] == "-" else tuple(dict.fromkeys((*current, name)))
-    return Selection(current, root=root)
+    strict_discovery = env.get("CONTEXTFORGE_STRICT_DISCOVERY") == "1"
+    return Selection(
+        current,
+        root=manifest_root,
+        blocked_project_scoped=blocked,
+        strict_discovery=strict_discovery,
+        worktree_root=wt_root if is_linked else None,
+    )
 
 
 def bearer(env: Mapping[str, str], token_file: Path | None) -> str:
@@ -123,18 +188,31 @@ def bearer(env: Mapping[str, str], token_file: Path | None) -> str:
 
 
 class Gateway:
-    def __init__(self, base_url: str, token: str, server_ids: Mapping[str, str], *, ca_file: str | None = None, timeout: float = 120):
+    def __init__(self, base_url: str, token: str, server_ids: Mapping[str, str], *, ca_file: str | None = None,
+                 timeout: float = 120, discovery_timeout: float = 10.0):
+        if discovery_timeout <= 0:
+            raise ValueError("discovery timeout must be positive")
         self.base_url = base_url.rstrip("/")
         self.token = token
         self.server_ids = dict(server_ids)
+        self._pinned_server_ids = frozenset(server_ids.keys())
         self.verify = ssl.create_default_context(cafile=ca_file) if ca_file else True
         self.timeout = timeout
+        self.discovery_timeout = discovery_timeout
         self._lookup_lock = asyncio.Lock()
         self._registry: list[dict[str, Any]] | None = None
 
     def client(self) -> httpx.AsyncClient:
         headers = {"Authorization": f"Bearer {self.token}"} if self.token else {}
         return httpx.AsyncClient(headers=headers, verify=self.verify, timeout=httpx.Timeout(self.timeout))
+
+    async def invalidate_discovered(self, services: Iterable[str] | None = None) -> None:
+        async with self._lookup_lock:
+            self._registry = None
+            targets = list(self.server_ids.keys()) if services is None else list(services)
+            for service in targets:
+                if service not in self._pinned_server_ids:
+                    self.server_ids.pop(service, None)
 
     async def server_id(self, service: str) -> str:
         async with self._lookup_lock:
@@ -163,7 +241,10 @@ class Gateway:
                 self._registry = items
             matches = [item["id"] for item in self._registry if item.get("name") == service]
             if len(matches) != 1:
-                raise ValueError(f"expected one virtual server named {service!r}, found {len(matches)}; supply CONTEXTFORGE_SERVER_IDS if registry listing is unavailable")
+                raise ServiceNotFoundError(
+                    f"expected one virtual server named {service!r}, found {len(matches)}; "
+                    "supply CONTEXTFORGE_SERVER_IDS if registry listing is unavailable"
+                )
             self.server_ids[service] = matches[0]
             return matches[0]
 
@@ -190,16 +271,18 @@ class Gateway:
         tools = []
         cursor = None
         seen = set()
-        async with self.session(service) as session:
-            while True:
-                page = await session.list_tools(params=types.PaginatedRequestParams(cursor=cursor) if cursor else None)
-                tools.extend(page.tools)
-                cursor = page.nextCursor
-                if cursor is None:
-                    return tools
-                if cursor in seen:
-                    raise ValueError(f"repeated tools/list cursor from {service}")
-                seen.add(cursor)
+        # One outer timeout covers both server_id lookup (including lock wait) and pagination.
+        async with asyncio.timeout(self.discovery_timeout):
+            async with self.session(service) as session:
+                while True:
+                    page = await session.list_tools(params=types.PaginatedRequestParams(cursor=cursor) if cursor else None)
+                    tools.extend(page.tools)
+                    cursor = page.nextCursor
+                    if cursor is None:
+                        return tools
+                    if cursor in seen:
+                        raise ValueError(f"repeated tools/list cursor from {service}")
+                    seen.add(cursor)
 
     async def call(self, service: str, request: types.CallToolRequest) -> types.CallToolResult:
         async with self.session(service) as session:
@@ -208,75 +291,201 @@ class Gateway:
             return await session.send_request(types.ClientRequest(request), types.CallToolResult)
 
 
+@dataclass(frozen=True)
+class _CatalogSnapshot:
+    routes: dict[str, tuple[str, str]]
+    catalog: list[types.Tool]
+    revision: str
+
+
 class ToolRouter:
-    def __init__(self, selection: Selection, gateway: Gateway, page_size: int = 100):
+    def __init__(self, selection: Selection, gateway: Gateway, page_size: int = 100, retry_interval_s: float = 5.0):
         if page_size < 1:
             raise ValueError("page size must be positive")
+        if retry_interval_s < 0:
+            raise ValueError("retry interval must be non-negative")
         self.selection = selection
         self.gateway = gateway
         self.page_size = page_size
-        self.routes: dict[str, tuple[str, str]] = {}
-        self.catalog: list[types.Tool] | None = None
-        self._catalog_lock = asyncio.Lock()
-        self._revision = ""
+        self.retry_interval_s = retry_interval_s
+        self._snapshot: _CatalogSnapshot | None = None
+        self._service_tools: dict[str, list[types.Tool]] = {}
+        self._degraded: set[str] = set()
+        self._last_probe: float = 0.0
+        self._init_lock = asyncio.Lock()
+        self._probe_lock = asyncio.Lock()
+
+    @property
+    def routes(self) -> dict[str, tuple[str, str]]:
+        return self._snapshot.routes if self._snapshot is not None else {}
+
+    @property
+    def catalog(self) -> list[types.Tool] | None:
+        return self._snapshot.catalog if self._snapshot is not None else None
+
+    @property
+    def _revision(self) -> str:
+        return self._snapshot.revision if self._snapshot is not None else ""
+
+    async def _invalidate_gateway(self, services: Iterable[str] | None = None) -> None:
+        invalidate = getattr(self.gateway, "invalidate_discovered", None)
+        if invalidate is not None:
+            await invalidate(services)
+
+    async def _fetch_service(self, service: str) -> tuple[str, list[types.Tool]]:
+        seen: set[str] = set()
+        filtered: list[types.Tool] = []
+        for tool in await self.gateway.tools(service):
+            if tool.name in seen:
+                raise ValueError(f"duplicate tool {tool.name!r} from {service}")
+            seen.add(tool.name)
+            if service in self.selection.readonly_services and not (tool.annotations and tool.annotations.readOnlyHint is True):
+                continue
+            filtered.append(tool)
+        return service, filtered
+
+    @staticmethod
+    def _build_snapshot(service_tools: Mapping[str, list[types.Tool]]) -> _CatalogSnapshot:
+        entries: list[tuple[str, types.Tool]] = []
+        for service in sorted(service_tools):
+            for tool in service_tools[service]:
+                entries.append((service, tool))
+        counts: dict[str, int] = {}
+        for _, tool in entries:
+            counts[tool.name] = counts.get(tool.name, 0) + 1
+        occupied = {name for name, count in counts.items() if count == 1}
+        catalog: list[types.Tool] = []
+        routes: dict[str, tuple[str, str]] = {}
+        for service, tool in entries:
+            name = tool.name
+            if counts[name] > 1:
+                prefix = f"{service}__{name}"
+                name = prefix
+                attempt = 0
+                while name in occupied or len(name) > 64:
+                    digest = hashlib.sha256(f"{service}\0{tool.name}\0{attempt}".encode()).hexdigest()[:16]
+                    name = f"{prefix[:46]}__{digest}"
+                    attempt += 1
+                occupied.add(name)
+            routes[name] = (service, tool.name)
+            catalog.append(tool.model_copy(update={"name": name}))
+        sorted_catalog = sorted(catalog, key=lambda tool: tool.name)
+        revision = hashlib.sha256(
+            json.dumps([tool.model_dump(mode="json", by_alias=True) for tool in sorted_catalog], sort_keys=True).encode()
+        ).hexdigest()[:16]
+        return _CatalogSnapshot(routes=routes, catalog=sorted_catalog, revision=revision)
 
     async def load(self) -> None:
-        async with self._catalog_lock:
-            if self.catalog is not None:
+        if self._snapshot is not None:
+            return
+        async with self._init_lock:
+            if self._snapshot is not None:
                 return
-            entries = []
-            for service in sorted(self.selection.services):
-                seen = set()
-                for tool in await self.gateway.tools(service):
-                    if tool.name in seen:
-                        raise ValueError(f"duplicate tool {tool.name!r} from {service}")
-                    seen.add(tool.name)
-                    if service in self.selection.readonly_services and not (tool.annotations and tool.annotations.readOnlyHint is True):
-                        continue
-                    entries.append((service, tool))
-            counts: dict[str, int] = {}
-            for _, tool in entries:
-                counts[tool.name] = counts.get(tool.name, 0) + 1
-            occupied = {name for name, count in counts.items() if count == 1}
-            catalog = []
-            routes = {}
-            for service, tool in entries:
-                name = tool.name
-                if counts[name] > 1:
-                    prefix = f"{service}__{name}"
-                    name = prefix
-                    attempt = 0
-                    while name in occupied or len(name) > 64:
-                        digest = hashlib.sha256(f"{service}\0{tool.name}\0{attempt}".encode()).hexdigest()[:16]
-                        name = f"{prefix[:46]}__{digest}"
-                        attempt += 1
-                    occupied.add(name)
-                routes[name] = (service, tool.name)
-                catalog.append(tool.model_copy(update={"name": name}))
-            self.routes = routes
-            self.catalog = sorted(catalog, key=lambda tool: tool.name)
-            self._revision = hashlib.sha256(json.dumps([tool.model_dump(mode="json", by_alias=True) for tool in self.catalog], sort_keys=True).encode()).hexdigest()[:16]
+            if not self.selection.services:
+                self._snapshot = self._build_snapshot({})
+                return
+            services = sorted(self.selection.services)
+            outcomes = await asyncio.gather(*(self._fetch_service(svc) for svc in services), return_exceptions=True)
+            ok_tools: dict[str, list[types.Tool]] = {}
+            failed: list[tuple[str, BaseException]] = []
+            for svc, outcome in zip(services, outcomes):
+                if isinstance(outcome, BaseException):
+                    if not is_degradable_discovery_error(outcome):
+                        await self._invalidate_gateway()
+                        raise outcome
+                    failed.append((svc, outcome))
+                else:
+                    ok_tools[svc] = outcome[1]
+            if failed and (self.selection.strict_discovery or not ok_tools):
+                await self._invalidate_gateway()
+                raise failed[0][1]
+            for svc, exc in failed:
+                _emit_warning({
+                    "event": "service_degraded",
+                    "service": svc,
+                    "error_type": type(exc).__name__,
+                    "message": _sanitize_error(exc),
+                })
+            self._service_tools = ok_tools
+            self._degraded = {svc for svc, _ in failed}
+            self._last_probe = time.monotonic()
+            self._snapshot = self._build_snapshot(ok_tools)
+
+    async def _maybe_recover(self, *, from_list_tools: bool) -> None:
+        if not self._degraded:
+            return
+        if (time.monotonic() - self._last_probe) < self.retry_interval_s:
+            return
+        if self._probe_lock.locked():
+            return
+        async with self._probe_lock:
+            if not self._degraded:
+                return
+            if (time.monotonic() - self._last_probe) < self.retry_interval_s:
+                return
+            targets = sorted(self._degraded)
+            await self._invalidate_gateway(targets)
+            outcomes = await asyncio.gather(*(self._fetch_service(svc) for svc in targets), return_exceptions=True)
+            self._last_probe = time.monotonic()
+            recovered: dict[str, list[types.Tool]] = {}
+            still_degraded: set[str] = set()
+            for svc, outcome in zip(targets, outcomes):
+                if isinstance(outcome, BaseException):
+                    if not is_degradable_discovery_error(outcome):
+                        if from_list_tools:
+                            raise outcome
+                        _emit_warning({
+                            "event": "service_recovery_error",
+                            "service": svc,
+                            "error_type": type(outcome).__name__,
+                            "message": _sanitize_error(outcome),
+                        })
+                        still_degraded.add(svc)
+                    else:
+                        still_degraded.add(svc)
+                else:
+                    recovered[svc] = outcome[1]
+            if recovered:
+                merged = dict(self._service_tools)
+                merged.update(recovered)
+                new_snapshot = self._build_snapshot(merged)
+                self._service_tools = merged
+                self._degraded = still_degraded
+                self._snapshot = new_snapshot
+            else:
+                self._degraded = still_degraded
 
     async def list_tools(self, request: types.ListToolsRequest) -> types.ServerResult:
-        await self.load()
+        if self._snapshot is None:
+            await self.load()
+        else:
+            await self._maybe_recover(from_list_tools=True)
+        snap = self._snapshot
         offset = 0
         cursor = request.params.cursor if request.params else None
         if cursor is not None:
             revision, separator, position = cursor.partition(":")
-            if revision != self._revision or separator != ":" or not position.isdigit():
+            if revision != snap.revision or separator != ":" or not position.isdigit():
                 raise McpError(types.ErrorData(code=types.INVALID_PARAMS, message="invalid router cursor"))
             offset = int(position)
-            if offset <= 0 or offset >= len(self.catalog) or offset % self.page_size:
+            if offset <= 0 or offset >= len(snap.catalog) or offset % self.page_size:
                 raise McpError(types.ErrorData(code=types.INVALID_PARAMS, message="invalid router cursor offset"))
         end = offset + self.page_size
         return types.ServerResult(types.ListToolsResult(
-            tools=self.catalog[offset:end],
-            nextCursor=f"{self._revision}:{end}" if end < len(self.catalog) else None,
+            tools=snap.catalog[offset:end],
+            nextCursor=f"{snap.revision}:{end}" if end < len(snap.catalog) else None,
         ))
 
     async def call_tool(self, request: types.CallToolRequest) -> types.ServerResult:
-        await self.load()
-        route = self.routes.get(request.params.name)
+        snap = self._snapshot
+        if snap is None:
+            await self.load()
+            snap = self._snapshot
+        route = snap.routes.get(request.params.name)
+        if route is None and self._degraded:
+            await self._maybe_recover(from_list_tools=False)
+            snap = self._snapshot
+            route = snap.routes.get(request.params.name)
         if route is None:
             raise McpError(types.ErrorData(code=types.INVALID_PARAMS, message=f"unknown or unselected tool: {request.params.name}"))
         service, original = route
@@ -313,15 +522,35 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError(f"project cwd is not a directory: {cwd}")
         selection = select_services(cwd, os.environ, args.baseline.expanduser())
         if args.describe:
-            print(json.dumps({"cwd": str(cwd), "manifest_root": str(selection.root) if selection.root else None,
-                              "services": selection.services, "readonly_services": sorted(selection.readonly_services)}))
+            print(json.dumps({
+                "cwd": str(cwd),
+                "manifest_root": str(selection.root) if selection.root else None,
+                "services": selection.services,
+                "readonly_services": sorted(selection.readonly_services),
+                "blocked_project_scoped": list(selection.blocked_project_scoped),
+                "strict_discovery": selection.strict_discovery,
+            }))
             return 0
+        if selection.blocked_project_scoped:
+            _emit_warning({
+                "event": "blocked_project_scoped_in_worktree",
+                "services": list(selection.blocked_project_scoped),
+                "worktree_root": str(selection.worktree_root) if selection.worktree_root else None,
+                "manifest_root": str(selection.root) if selection.root else None,
+            })
         ids = json.loads(os.environ.get("CONTEXTFORGE_SERVER_IDS", "{}"))
         if not isinstance(ids, dict) or any(not isinstance(key, str) or not isinstance(value, str) or not value for key, value in ids.items()):
             raise ValueError("CONTEXTFORGE_SERVER_IDS must be a JSON object mapping names to nonempty server IDs")
-        gateway = Gateway(os.environ.get("CONTEXTFORGE_BASE_URL", "http://127.0.0.1:4444"),
-                          bearer(os.environ, args.token_file), ids, ca_file=os.environ.get("CONTEXTFORGE_CA_FILE"))
-        asyncio.run(run(ToolRouter(selection, gateway, args.page_size)))
+        discovery_timeout = float(os.environ.get("CONTEXTFORGE_DISCOVERY_TIMEOUT", "10.0"))
+        retry_interval_s = float(os.environ.get("CONTEXTFORGE_RETRY_INTERVAL", "5.0"))
+        gateway = Gateway(
+            os.environ.get("CONTEXTFORGE_BASE_URL", "http://127.0.0.1:4444"),
+            bearer(os.environ, args.token_file),
+            ids,
+            ca_file=os.environ.get("CONTEXTFORGE_CA_FILE"),
+            discovery_timeout=discovery_timeout,
+        )
+        asyncio.run(run(ToolRouter(selection, gateway, args.page_size, retry_interval_s=retry_interval_s)))
         return 0
     except (OSError, ValueError) as exc:
         print(f"contextforge-project-router: {exc}", file=sys.stderr)

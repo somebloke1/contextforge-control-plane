@@ -429,5 +429,250 @@ class TransportIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(sum(b'mcp-session-id' in headers for headers in self.headers), 3)
 
 
+class Stage4dRouterHardeningTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.baseline = self.root / 'baseline.json'
+        self.baseline.write_text(json.dumps({'services': ['base_a', 'base_b']}))
+
+    def git(self, *args):
+        return subprocess.run(['git', *map(str, args)], check=True, capture_output=True, text=True).stdout.strip()
+
+    def _init_primary_and_linked(self, *, separate_git_dir=False):
+        primary = self.root / 'primary'
+        primary.mkdir()
+        if separate_git_dir:
+            gitdir = self.root / 'external.git'
+            self.git('init', f'--separate-git-dir={gitdir}', primary)
+        else:
+            self.git('init', primary)
+        self.git('-C', primary, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
+                 'commit', '--allow-empty', '-m', 'init')
+        primary.joinpath('.contextforge.json').write_text(json.dumps({
+            'add': ['github_server', 'serena_primary_ref', 'codegraph_primary_idx']
+        }))
+        linked = self.root / 'linked'
+        self.git('-C', primary, 'worktree', 'add', '--detach', linked)
+        return primary, linked
+
+    def test_linked_worktree_blocks_project_scoped_and_allows_local_opt_in(self):
+        primary, linked = self._init_primary_and_linked(separate_git_dir=False)
+        prim_sel = router.select_services(primary, {}, self.baseline)
+        self.assertEqual(('base_a', 'base_b', 'github_server', 'serena_primary_ref', 'codegraph_primary_idx'), prim_sel.services)
+        self.assertEqual((), prim_sel.blocked_project_scoped)
+        self.assertFalse(prim_sel.strict_discovery)
+
+        linked_sel = router.select_services(linked, {}, self.baseline)
+        self.assertEqual(('base_a', 'base_b', 'github_server'), linked_sel.services)
+        self.assertEqual(('serena_primary_ref', 'codegraph_primary_idx'), linked_sel.blocked_project_scoped)
+        self.assertFalse(linked_sel.strict_discovery)
+
+        with mock.patch.dict(os.environ, {}, clear=True), mock.patch('builtins.print') as output:
+            self.assertEqual(0, router.main(['--cwd', str(linked), '--baseline', str(self.baseline), '--describe']))
+            payload = json.loads(output.call_args.args[0])
+            self.assertEqual(['serena_primary_ref', 'codegraph_primary_idx'], payload['blocked_project_scoped'])
+
+        linked.joinpath('.contextforge.local.json').write_text(json.dumps({'add': ['serena_worktree_own']}))
+        opt_sel = router.select_services(linked, {}, self.baseline)
+        self.assertEqual(('base_a', 'base_b', 'github_server', 'serena_worktree_own'), opt_sel.services)
+        self.assertEqual(('serena_primary_ref', 'codegraph_primary_idx'), opt_sel.blocked_project_scoped)
+
+    def test_separate_git_dir_linked_worktree_blocks_project_scoped(self):
+        primary, linked = self._init_primary_and_linked(separate_git_dir=True)
+        linked.joinpath('.contextforge.json').write_text(json.dumps({'add': ['github_server', 'serena_tracked_ref', 'codegraph-idx']}))
+        sel = router.select_services(linked, {}, self.baseline)
+        self.assertEqual(('base_a', 'base_b', 'github_server'), sel.services)
+        self.assertEqual(('serena_tracked_ref', 'codegraph-idx'), sel.blocked_project_scoped)
+
+        prim_sel = router.select_services(primary, {}, self.baseline)
+        self.assertIn('serena_primary_ref', prim_sel.services)
+        self.assertEqual((), prim_sel.blocked_project_scoped)
+
+    def test_strict_discovery_modes(self):
+        self.assertTrue(router.Selection(('a',)).strict_discovery)
+        self.assertTrue(router.select_services(self.root, {'CONTEXTFORGE_ROLE_SERVER': 'role_srv'}, self.baseline).strict_discovery)
+        self.assertTrue(router.select_services(self.root, {'CONTEXTFORGE_PROJECT_SERVICES': 'only_a'}, self.baseline).strict_discovery)
+        self.assertTrue(router.select_services(self.root, {'CONTEXTFORGE_STRICT_DISCOVERY': '1'}, self.baseline).strict_discovery)
+        self.assertFalse(router.select_services(self.root, {'CONTEXTFORGE_PROJECT_SERVICES': '+extra'}, self.baseline).strict_discovery)
+
+    async def test_real_gateway_transport_failures_degrade_via_exception_group(self):
+        import socket
+        import threading
+        import uvicorn
+
+        mode = {'status': 500}
+        hang_event = asyncio.Event()
+
+        async def app(scope, receive, send):
+            if scope['type'] != 'http':
+                return
+            st = mode['status']
+            if st == 'hang':
+                await asyncio.sleep(5)
+                return
+            await send({'type': 'http.response.start', 'status': st, 'headers': [(b'content-type', b'application/json')]})
+            await send({'type': 'http.response.body', 'body': b'{"error":"boom"}'})
+
+        sock = socket.socket()
+        sock.bind(('127.0.0.1', 0))
+        port = sock.getsockname()[1]
+        server = uvicorn.Server(uvicorn.Config(app, log_level='critical', lifespan='off'))
+        thread = threading.Thread(target=server.run, kwargs={'sockets': [sock]}, daemon=True)
+        thread.start()
+        await asyncio.sleep(0.1)
+        try:
+            for code in (500, 401, 404, 'hang'):
+                mode['status'] = code
+                gw = router.Gateway(f'http://127.0.0.1:{port}', '', {'bad': 'bad-id'}, discovery_timeout=0.25)
+                with self.assertRaises(BaseException) as caught:
+                    await gw.tools('bad')
+                self.assertTrue(router.is_degradable_discovery_error(caught.exception), f'code={code} exc={caught.exception!r}')
+
+            # Connection refused
+            closed = socket.socket()
+            closed.bind(('127.0.0.1', 0))
+            closed_port = closed.getsockname()[1]
+            closed.close()
+            gw_refused = router.Gateway(f'http://127.0.0.1:{closed_port}', '', {'bad': 'bad-id'}, discovery_timeout=1.0)
+            with self.assertRaises(BaseException) as caught_ref:
+                await gw_refused.tools('bad')
+            self.assertTrue(router.is_degradable_discovery_error(caught_ref.exception))
+        finally:
+            server.should_exit = True
+            await asyncio.to_thread(thread.join, 5)
+            del hang_event
+
+    async def test_partial_outage_degrades_total_outage_and_fatal_errors_propagate(self):
+        class StubGW:
+            def __init__(self, outcomes):
+                self.outcomes = outcomes
+                self.invalidated = []
+            async def invalidate_discovered(self, services=None):
+                self.invalidated.append(services)
+            async def tools(self, service):
+                val = self.outcomes[service]
+                if isinstance(val, BaseException):
+                    raise val
+                return val
+            async def call(self, service, request):
+                return types.CallToolResult(content=[types.TextContent(type='text', text=f'{service}:{request.params.name}')])
+
+        # Partial outage (including ExceptionGroup wrapping McpError) keeps healthy service alive
+        eg = BaseExceptionGroup('tg', [McpError(types.ErrorData(code=-32000, message='down'))])
+        gw = StubGW({'a': [tool('ok_a')], 'b': eg, 'c': router.ServiceNotFoundError('missing')})
+        inst = router.ToolRouter(router.Selection(('a', 'b', 'c'), strict_discovery=False), gw, retry_interval_s=0.05)
+        with mock.patch('sys.stderr') as err:
+            await inst.load()
+            self.assertTrue(err.write.called)
+        self.assertEqual({'ok_a'}, set(inst.routes))
+        self.assertEqual({'b', 'c'}, inst._degraded)
+
+        # Total outage fails closed and invalidates discovered IDs
+        gw_all_down = StubGW({'a': eg, 'b': router.ServiceNotFoundError('missing')})
+        inst_down = router.ToolRouter(router.Selection(('a', 'b'), strict_discovery=False), gw_all_down)
+        with self.assertRaises(BaseExceptionGroup):
+            await inst_down.load()
+        self.assertIsNone(inst_down.catalog)
+        self.assertEqual([None], gw_all_down.invalidated)
+
+        # Fatal errors always propagate even when strict_discovery=False
+        for fatal in (ValueError('duplicate'), asyncio.CancelledError()):
+            gw_fatal = StubGW({'a': [tool('ok')], 'b': fatal})
+            inst_fatal = router.ToolRouter(router.Selection(('a', 'b'), strict_discovery=False), gw_fatal)
+            with self.assertRaises(type(fatal)):
+                await inst_fatal.load()
+            self.assertEqual([None], gw_fatal.invalidated)
+
+        # Strict discovery fails closed on degradable errors and invalidates
+        gw_strict = StubGW({'a': [tool('ok')], 'b': eg})
+        inst_strict = router.ToolRouter(router.Selection(('a', 'b'), strict_discovery=True), gw_strict)
+        with self.assertRaises(BaseExceptionGroup):
+            await inst_strict.load()
+        self.assertEqual([None], gw_strict.invalidated)
+
+        # Repeated cursor (ValueError) stays fatal even wrapped inside an ExceptionGroup
+        mixed_eg = BaseExceptionGroup('mixed', [McpError(types.ErrorData(code=-1, message='x')), ValueError('repeated cursor')])
+        self.assertFalse(router.is_degradable_discovery_error(mixed_eg))
+
+    async def test_healthy_call_is_lock_free_during_slow_recovery_probe(self):
+        probe_started = asyncio.Event()
+        release_probe = asyncio.Event()
+        probe_calls = 0
+
+        class SlowRecoverGW:
+            async def invalidate_discovered(self, services=None):
+                return None
+            async def tools(self, service):
+                nonlocal probe_calls
+                if service == 'healthy':
+                    return [tool('ping')]
+                probe_calls += 1
+                if probe_calls == 1:
+                    raise router.ServiceNotFoundError('not yet')
+                probe_started.set()
+                await release_probe.wait()
+                return [tool('recovered')]
+            async def call(self, service, request):
+                return types.CallToolResult(content=[types.TextContent(type='text', text='pong')])
+
+        inst = router.ToolRouter(router.Selection(('healthy', 'flaky'), strict_discovery=False), SlowRecoverGW(), retry_interval_s=0.0)
+        await inst.load()
+        self.assertEqual({'ping'}, set(inst.routes))
+
+        # Trigger slow recovery in background via list_tools
+        recover_task = asyncio.create_task(inst.list_tools(types.ListToolsRequest()))
+        await asyncio.wait_for(probe_started.wait(), timeout=2.0)
+
+        # Healthy call_tool must complete immediately without waiting for release_probe
+        res = await asyncio.wait_for(inst.call_tool(call('ping')), timeout=0.25)
+        self.assertEqual('pong', res.root.content[0].text)
+
+        release_probe.set()
+        listed = (await recover_task).root
+        self.assertEqual({'ping', 'recovered'}, {item.name for item in listed.tools})
+
+    async def test_stale_server_id_eviction_preserves_pinned_and_invalidates_cursor(self):
+        registry_state = {'id': 'old-id'}
+        def respond(request):
+            return httpx.Response(200, json={'servers': [
+                {'name': 'pinned', 'id': 'pinned-id'},
+                {'name': 'recreated', 'id': registry_state['id']},
+            ]})
+        gw = router.Gateway('http://unused', '', {'pinned': 'pinned-id'}, discovery_timeout=2.0)
+        with mock.patch.object(gw, 'client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(respond))):
+            self.assertEqual('old-id', await gw.server_id('recreated'))
+            registry_state['id'] = 'new-id'
+            await gw.invalidate_discovered(['recreated', 'pinned'])
+            self.assertEqual('pinned-id', gw.server_ids['pinned'])
+            self.assertNotIn('recreated', gw.server_ids)
+            self.assertEqual('new-id', await gw.server_id('recreated'))
+
+        # Recovery introducing collision updates aliases and invalidates old pagination cursor
+        state = {'up': False}
+        class CollisionGW:
+            async def invalidate_discovered(self, services=None):
+                return None
+            async def tools(self, service):
+                if service == 'b' and not state['up']:
+                    raise router.ServiceNotFoundError('down')
+                return [tool('shared'), tool(f'only_{service}')]
+            async def call(self, service, request):
+                return types.CallToolResult(content=[types.TextContent(type='text', text=service)])
+
+        inst = router.ToolRouter(router.Selection(('a', 'b'), strict_discovery=False), CollisionGW(), page_size=1, retry_interval_s=0.0)
+        first = (await inst.list_tools(types.ListToolsRequest())).root
+        old_cursor = first.nextCursor
+        self.assertIsNotNone(old_cursor)
+        state['up'] = True
+        after = (await inst.list_tools(types.ListToolsRequest())).root
+        names = [item.name for item in after.tools]
+        self.assertEqual({'a__shared', 'b__shared', 'only_a', 'only_b'}, set(inst.routes))
+        self.assertTrue(len(names) == 1)
+        with self.assertRaises(McpError):
+            await inst.list_tools(types.ListToolsRequest(params=types.PaginatedRequestParams(cursor=old_cursor)))
+
+
 if __name__ == '__main__':
     unittest.main()

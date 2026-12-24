@@ -106,19 +106,42 @@ pagination and matches canonical names exactly. URLs are
 `<base>/servers/<id>/mcp/` using SDK streamable HTTP sessions.
 
 Initialization opens no upstream connection. The first list or call snapshots
-all selected tool catalogs, following upstream pagination. Discovery is atomic:
-an unavailable selected service fails the request instead of silently dropping
-tools. Each upstream operation owns and closes its HTTP/MCP session; calls are
-not replayed automatically. Unique tool names are retained. Collisions receive
-`<server>__<tool>` aliases, with deterministic hash suffixes when needed to avoid
-existing names or exceed 64 characters. Arguments, request metadata, tool
-schemas/extensions, result content/structured content, and MCP errors are
-forwarded; the upstream SDK assigns its own JSON-RPC IDs. Only cataloged selected
-names can be called, including before a client has listed tools. Downstream
-pagination defaults to 100 tools (`--page-size`); catalog changes take effect
-after restarting the router. Prompts/resources and upstream server-initiated
-sampling/elicitation are outside this first-pass contract. Native checkout-bound
-Serena/CodeGraph remain independent and opt-in.
+selected tool catalogs concurrently, following upstream pagination. Ordinary
+ad-hoc baseline/manifest sessions isolate degradable single-service discovery
+failures (HTTP errors, MCP protocol errors, connection/timeout errors, and
+missing/ambiguous virtual servers, including `BaseExceptionGroup`-wrapped
+transport errors) with a short per-service discovery timeout
+(`CONTEXTFORGE_DISCOVERY_TIMEOUT`, default `10.0` s) so healthy services still
+load; total outages, `CONTEXTFORGE_ROLE_SERVER`, explicit non-delta
+`CONTEXTFORGE_PROJECT_SERVICES` replacements, `CONTEXTFORGE_STRICT_DISCOVERY=1`,
+cancellation, duplicate tool names, and repeated pagination cursors remain
+strictly fail-closed and clear discovered server IDs on failed cold loads.
+Degraded services are retried automatically outside healthy-call locking after
+`CONTEXTFORGE_RETRY_INTERVAL` (default `5.0` s) on subsequent `tools/list` or
+route-miss `tools/call` requests, evicting non-pinned discovered server IDs
+while preserving `CONTEXTFORGE_SERVER_IDS` pins. Because this router does not
+advertise `notifications/tools/list_changed`, clients discover recovered tools
+on their next `tools/list` or route-miss `tools/call`; recovered tool-name
+collisions deterministically recompute `<server>__<tool>` aliases and update
+the catalog revision (invalidating stale pagination cursors with `-32602`).
+
+Linked worktrees (detected by comparing `--git-dir` and `--git-common-dir`,
+covering both standard and `--separate-git-dir` linked worktrees) inherit shared
+services from the primary checkout's manifests but block inherited
+`project_scoped` servers (`serena_*`, `serena-`, `codegraph_*`, `codegraph-`)
+unless explicitly opted in via the worktree's own `.contextforge.local.json` or
+`CONTEXTFORGE_PROJECT_SERVICES`. `--describe` reports filtered names under
+`blocked_project_scoped`. Each upstream operation owns and closes its HTTP/MCP
+session; calls are not replayed automatically. Unique tool names are retained.
+Collisions receive `<server>__<tool>` aliases, with deterministic hash suffixes
+when needed to avoid existing names or exceed 64 characters. Arguments, request
+metadata, tool schemas/extensions, result content/structured content, and MCP
+errors are forwarded; the upstream SDK assigns its own JSON-RPC IDs. Only
+cataloged selected names can be called, including before a client has listed
+tools. Downstream pagination defaults to 100 tools (`--page-size`).
+Prompts/resources and upstream server-initiated sampling/elicitation are outside
+this first-pass contract. Native checkout-bound Serena/CodeGraph remain
+independent and opt-in.
 
 Validation: `.venv/bin/python -m unittest discover -s tests -p
 test_contextforge_project_router.py -v` covers selection, linked/detached Git
