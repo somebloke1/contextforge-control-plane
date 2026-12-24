@@ -503,7 +503,6 @@ class Stage4dRouterHardeningTests(unittest.IsolatedAsyncioTestCase):
         import uvicorn
 
         mode = {'status': 500}
-        hang_event = asyncio.Event()
 
         async def app(scope, receive, send):
             if scope['type'] != 'http':
@@ -542,7 +541,6 @@ class Stage4dRouterHardeningTests(unittest.IsolatedAsyncioTestCase):
         finally:
             server.should_exit = True
             await asyncio.to_thread(thread.join, 5)
-            del hang_event
 
     async def test_partial_outage_degrades_total_outage_and_fatal_errors_propagate(self):
         class StubGW:
@@ -672,6 +670,292 @@ class Stage4dRouterHardeningTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(len(names) == 1)
         with self.assertRaises(McpError):
             await inst.list_tools(types.ListToolsRequest(params=types.PaginatedRequestParams(cursor=old_cursor)))
+
+    async def test_real_gateway_healthy_call_not_blocked_by_slow_registry_probe(self):
+        import socket
+        import threading
+        import time
+        import uvicorn
+        from mcp.server.lowlevel import Server
+        from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
+
+        upstream = Server('healthy-upstream')
+
+        async def list_tools(request):
+            return types.ServerResult(types.ListToolsResult(tools=[tool('ping')]))
+
+        async def call_tool(request):
+            return types.ServerResult(types.CallToolResult(content=[types.TextContent(type='text', text='pong')]))
+
+        upstream.request_handlers[types.ListToolsRequest] = list_tools
+        upstream.request_handlers[types.CallToolRequest] = call_tool
+        manager = StreamableHTTPSessionManager(upstream, json_response=True)
+        ready = threading.Event()
+        registry_in_flight = threading.Event()
+        delay_registry = {'on': False}
+        stop_flag = {'stop': False}
+
+        async def app(scope, receive, send):
+            if scope['type'] == 'lifespan':
+                async with manager.run():
+                    await receive()
+                    await send({'type': 'lifespan.startup.complete'})
+                    ready.set()
+                    await receive()
+                    await send({'type': 'lifespan.shutdown.complete'})
+                return
+            path = scope['path']
+            if path == '/servers':
+                if delay_registry['on']:
+                    registry_in_flight.set()
+                    for _ in range(30):
+                        if stop_flag['stop']:
+                            break
+                        await asyncio.sleep(0.05)
+                    body = json.dumps({'servers': [
+                        {'name': 'healthy', 'id': 'healthy-id'},
+                        {'name': 'flaky', 'id': 'flaky-id'},
+                    ]}).encode()
+                else:
+                    body = json.dumps({'servers': [
+                        {'name': 'healthy', 'id': 'healthy-id'},
+                    ]}).encode()
+                await send({'type': 'http.response.start', 'status': 200, 'headers': [(b'content-type', b'application/json')]})
+                await send({'type': 'http.response.body', 'body': body})
+                return
+            if scope['method'] == 'GET':
+                await send({'type': 'http.response.start', 'status': 405, 'headers': []})
+                await send({'type': 'http.response.body', 'body': b''})
+                return
+            await manager.handle_request(scope, receive, send)
+
+        sock = socket.socket()
+        sock.bind(('127.0.0.1', 0))
+        port = sock.getsockname()[1]
+        server = uvicorn.Server(uvicorn.Config(app, log_level='critical', lifespan='on'))
+        thread = threading.Thread(target=server.run, kwargs={'sockets': [sock]}, daemon=True)
+        thread.start()
+        self.assertTrue(await asyncio.to_thread(ready.wait, 5))
+        try:
+            gw = router.Gateway(f'http://127.0.0.1:{port}', '', {}, discovery_timeout=3.0)
+            inst = router.ToolRouter(router.Selection(('healthy', 'flaky'), strict_discovery=False), gw, retry_interval_s=0.0)
+            with mock.patch('sys.stderr'):
+                await inst.load()
+            self.assertEqual({'ping'}, set(inst.routes))
+            self.assertEqual({'flaky'}, inst._degraded)
+
+            delay_registry['on'] = True
+            recover_task = asyncio.create_task(inst.list_tools(types.ListToolsRequest()))
+            self.assertTrue(await asyncio.to_thread(registry_in_flight.wait, 2.0))
+
+            start = time.monotonic()
+            res = await asyncio.wait_for(inst.call_tool(call('ping')), timeout=0.5)
+            elapsed = time.monotonic() - start
+            self.assertEqual('pong', res.root.content[0].text)
+            self.assertLess(elapsed, 0.5)
+
+            await recover_task
+        finally:
+            stop_flag['stop'] = True
+            server.should_exit = True
+            await asyncio.to_thread(thread.join, 5)
+            self.assertFalse(thread.is_alive())
+
+    async def test_real_gateway_cold_load_pinned_service_survives_hung_registry_regardless_of_sort_order(self):
+        import socket
+        import threading
+        import time
+        import uvicorn
+        from mcp.server.lowlevel import Server
+        from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
+
+        upstream = Server('pinned-upstream')
+
+        async def list_tools(request):
+            return types.ServerResult(types.ListToolsResult(tools=[tool('ok_pinned')]))
+
+        upstream.request_handlers[types.ListToolsRequest] = list_tools
+        manager = StreamableHTTPSessionManager(upstream, json_response=True)
+        ready = threading.Event()
+        stop_flag = {'stop': False}
+
+        async def app(scope, receive, send):
+            if scope['type'] == 'lifespan':
+                async with manager.run():
+                    await receive()
+                    await send({'type': 'lifespan.startup.complete'})
+                    ready.set()
+                    await receive()
+                    await send({'type': 'lifespan.shutdown.complete'})
+                return
+            if scope['path'] == '/servers':
+                for _ in range(100):
+                    if stop_flag['stop']:
+                        break
+                    await asyncio.sleep(0.05)
+                await send({'type': 'http.response.start', 'status': 504, 'headers': [(b'content-type', b'application/json')]})
+                await send({'type': 'http.response.body', 'body': b'{"error":"timeout"}'})
+                return
+            if scope['method'] == 'GET':
+                await send({'type': 'http.response.start', 'status': 405, 'headers': []})
+                await send({'type': 'http.response.body', 'body': b''})
+                return
+            await manager.handle_request(scope, receive, send)
+
+        sock = socket.socket()
+        sock.bind(('127.0.0.1', 0))
+        port = sock.getsockname()[1]
+        server = uvicorn.Server(uvicorn.Config(app, log_level='critical', lifespan='on'))
+        thread = threading.Thread(target=server.run, kwargs={'sockets': [sock]}, daemon=True)
+        thread.start()
+        self.assertTrue(await asyncio.to_thread(ready.wait, 5))
+        try:
+            gw = router.Gateway(f'http://127.0.0.1:{port}', '', {'z_pinned': 'z-pinned-id'}, discovery_timeout=0.4)
+            inst = router.ToolRouter(router.Selection(('a_unpinned', 'z_pinned'), strict_discovery=False), gw)
+            start = time.monotonic()
+            with mock.patch('sys.stderr'):
+                await inst.load()
+            elapsed = time.monotonic() - start
+            self.assertIn('ok_pinned', inst.routes)
+            self.assertEqual({'a_unpinned'}, inst._degraded)
+            self.assertLess(elapsed, 1.5)
+        finally:
+            stop_flag['stop'] = True
+            server.should_exit = True
+            await asyncio.to_thread(thread.join, 5)
+            self.assertFalse(thread.is_alive())
+
+    async def test_real_gateway_double_hang_on_list_tools_and_delete_is_bounded(self):
+        import socket
+        import threading
+        import time
+        import uvicorn
+
+        stop_flag = {'stop': False}
+        delete_seen = {'count': 0}
+
+        async def read_body(receive):
+            chunks = []
+            while True:
+                msg = await receive()
+                chunks.append(msg.get('body', b''))
+                if not msg.get('more_body'):
+                    return b''.join(chunks)
+
+        async def app(scope, receive, send):
+            if scope['type'] != 'http':
+                return
+            method = scope['method']
+            if method == 'GET':
+                await send({'type': 'http.response.start', 'status': 405, 'headers': []})
+                await send({'type': 'http.response.body', 'body': b''})
+                return
+            if method == 'DELETE':
+                delete_seen['count'] += 1
+                for _ in range(200):
+                    if stop_flag['stop']:
+                        break
+                    await asyncio.sleep(0.05)
+                await send({'type': 'http.response.start', 'status': 204, 'headers': []})
+                await send({'type': 'http.response.body', 'body': b''})
+                return
+            raw = await read_body(receive)
+            payload = json.loads(raw)
+            rpc_method = payload.get('method')
+            if rpc_method == 'initialize':
+                proto = payload.get('params', {}).get('protocolVersion', '2025-03-26')
+                body = json.dumps({
+                    'jsonrpc': '2.0',
+                    'id': payload.get('id'),
+                    'result': {
+                        'protocolVersion': proto,
+                        'capabilities': {'tools': {}},
+                        'serverInfo': {'name': 'hang', 'version': '1'},
+                    },
+                }).encode()
+                await send({'type': 'http.response.start', 'status': 200, 'headers': [
+                    (b'content-type', b'application/json'),
+                    (b'mcp-session-id', b'sess-hang-1'),
+                ]})
+                await send({'type': 'http.response.body', 'body': body})
+                return
+            if rpc_method == 'notifications/initialized':
+                await send({'type': 'http.response.start', 'status': 202, 'headers': []})
+                await send({'type': 'http.response.body', 'body': b''})
+                return
+            if rpc_method == 'tools/list':
+                for _ in range(200):
+                    if stop_flag['stop']:
+                        break
+                    await asyncio.sleep(0.05)
+                return
+            await send({'type': 'http.response.start', 'status': 404, 'headers': []})
+            await send({'type': 'http.response.body', 'body': b''})
+
+        sock = socket.socket()
+        sock.bind(('127.0.0.1', 0))
+        port = sock.getsockname()[1]
+        server = uvicorn.Server(uvicorn.Config(app, log_level='critical', lifespan='off'))
+        thread = threading.Thread(target=server.run, kwargs={'sockets': [sock]}, daemon=True)
+        thread.start()
+        await asyncio.sleep(0.1)
+        try:
+            gw = router.Gateway(
+                f'http://127.0.0.1:{port}',
+                '',
+                {'hang': 'hang-id'},
+                timeout=6.0,
+                discovery_timeout=0.4,
+                cleanup_timeout=0.4,
+            )
+            start = time.monotonic()
+            with self.assertRaises(TimeoutError) as caught:
+                await gw.tools('hang')
+            elapsed = time.monotonic() - start
+            self.assertTrue(router.is_degradable_discovery_error(caught.exception))
+            self.assertGreaterEqual(delete_seen['count'], 1)
+            self.assertLess(elapsed, 2.0)
+        finally:
+            stop_flag['stop'] = True
+            server.should_exit = True
+            await asyncio.to_thread(thread.join, 5)
+            self.assertFalse(thread.is_alive())
+
+    async def test_route_miss_fatal_error_propagates_and_reopted_service_leaves_blocked_list(self):
+        # O1: fatal error during route-miss recovery must propagate directly.
+        calls = {'flaky': 0}
+
+        class DupRecoverGW:
+            async def invalidate_discovered(self, services=None):
+                return None
+
+            async def tools(self, service):
+                if service == 'healthy':
+                    return [tool('ok')]
+                calls['flaky'] += 1
+                if calls['flaky'] == 1:
+                    raise router.ServiceNotFoundError('down')
+                return [tool('dup'), tool('dup')]
+
+            async def call(self, service, request):
+                return types.CallToolResult(content=[types.TextContent(type='text', text='ok')])
+
+        inst = router.ToolRouter(router.Selection(('healthy', 'flaky'), strict_discovery=False), DupRecoverGW(), retry_interval_s=0.0)
+        with mock.patch('sys.stderr'):
+            await inst.load()
+        with self.assertRaises(ValueError):
+            await inst.call_tool(call('dup'))
+
+        # O2: opting back into a blocked project_scoped service removes it from blocked_project_scoped.
+        _, linked = self._init_primary_and_linked(separate_git_dir=False)
+        linked.joinpath('.contextforge.local.json').write_text(json.dumps({'add': ['serena_primary_ref']}))
+        opt_local = router.select_services(linked, {}, self.baseline)
+        self.assertIn('serena_primary_ref', opt_local.services)
+        self.assertEqual(('codegraph_primary_idx',), opt_local.blocked_project_scoped)
+
+        opt_delta = router.select_services(linked, {'CONTEXTFORGE_PROJECT_SERVICES': '+codegraph_primary_idx'}, self.baseline)
+        self.assertIn('codegraph_primary_idx', opt_delta.services)
+        self.assertEqual((), opt_delta.blocked_project_scoped)
 
 
 if __name__ == '__main__':

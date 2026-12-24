@@ -166,6 +166,9 @@ def select_services(cwd: Path, env: Mapping[str, str], baseline_path: Path) -> S
         for token in tokens:
             name = names([token[1:]])[0]
             current = tuple(item for item in current if item != name) if token[0] == "-" else tuple(dict.fromkeys((*current, name)))
+    if blocked:
+        selected_set = set(current)
+        blocked = tuple(name for name in blocked if name not in selected_set)
     strict_discovery = env.get("CONTEXTFORGE_STRICT_DISCOVERY") == "1"
     return Selection(
         current,
@@ -187,11 +190,26 @@ def bearer(env: Mapping[str, str], token_file: Path | None) -> str:
     return value.removeprefix("Bearer ").strip()
 
 
+class _BoundedDeleteAsyncClient(httpx.AsyncClient):
+    """AsyncClient that caps session-teardown DELETE requests independently of call timeout."""
+
+    def __init__(self, *args: Any, delete_timeout: float = 1.0, **kwargs: Any):
+        super().__init__(*args, **kwargs)
+        self._delete_timeout = delete_timeout
+
+    async def request(self, method: str, url: httpx.URL | str, **kwargs: Any) -> httpx.Response:
+        if method.upper() == "DELETE" and ("timeout" not in kwargs or kwargs["timeout"] is httpx.USE_CLIENT_DEFAULT):
+            kwargs["timeout"] = httpx.Timeout(self._delete_timeout)
+        return await super().request(method, url, **kwargs)
+
+
 class Gateway:
     def __init__(self, base_url: str, token: str, server_ids: Mapping[str, str], *, ca_file: str | None = None,
-                 timeout: float = 120, discovery_timeout: float = 10.0):
+                 timeout: float = 120, discovery_timeout: float = 10.0, cleanup_timeout: float = 1.0):
         if discovery_timeout <= 0:
             raise ValueError("discovery timeout must be positive")
+        if cleanup_timeout <= 0:
+            raise ValueError("cleanup timeout must be positive")
         self.base_url = base_url.rstrip("/")
         self.token = token
         self.server_ids = dict(server_ids)
@@ -199,12 +217,18 @@ class Gateway:
         self.verify = ssl.create_default_context(cafile=ca_file) if ca_file else True
         self.timeout = timeout
         self.discovery_timeout = discovery_timeout
+        self.cleanup_timeout = cleanup_timeout
         self._lookup_lock = asyncio.Lock()
         self._registry: list[dict[str, Any]] | None = None
 
     def client(self) -> httpx.AsyncClient:
         headers = {"Authorization": f"Bearer {self.token}"} if self.token else {}
-        return httpx.AsyncClient(headers=headers, verify=self.verify, timeout=httpx.Timeout(self.timeout))
+        return _BoundedDeleteAsyncClient(
+            headers=headers,
+            verify=self.verify,
+            timeout=httpx.Timeout(self.timeout),
+            delete_timeout=min(self.cleanup_timeout, self.discovery_timeout, self.timeout),
+        )
 
     async def invalidate_discovered(self, services: Iterable[str] | None = None) -> None:
         async with self._lookup_lock:
@@ -215,9 +239,13 @@ class Gateway:
                     self.server_ids.pop(service, None)
 
     async def server_id(self, service: str) -> str:
+        known = self.server_ids.get(service)
+        if known is not None:
+            return known
         async with self._lookup_lock:
-            if service in self.server_ids:
-                return self.server_ids[service]
+            known = self.server_ids.get(service)
+            if known is not None:
+                return known
             if self._registry is None:
                 items = []
                 cursor = None
@@ -411,7 +439,7 @@ class ToolRouter:
             self._last_probe = time.monotonic()
             self._snapshot = self._build_snapshot(ok_tools)
 
-    async def _maybe_recover(self, *, from_list_tools: bool) -> None:
+    async def _maybe_recover(self) -> None:
         if not self._degraded:
             return
         if (time.monotonic() - self._last_probe) < self.retry_interval_s:
@@ -432,17 +460,8 @@ class ToolRouter:
             for svc, outcome in zip(targets, outcomes):
                 if isinstance(outcome, BaseException):
                     if not is_degradable_discovery_error(outcome):
-                        if from_list_tools:
-                            raise outcome
-                        _emit_warning({
-                            "event": "service_recovery_error",
-                            "service": svc,
-                            "error_type": type(outcome).__name__,
-                            "message": _sanitize_error(outcome),
-                        })
-                        still_degraded.add(svc)
-                    else:
-                        still_degraded.add(svc)
+                        raise outcome
+                    still_degraded.add(svc)
                 else:
                     recovered[svc] = outcome[1]
             if recovered:
@@ -459,7 +478,7 @@ class ToolRouter:
         if self._snapshot is None:
             await self.load()
         else:
-            await self._maybe_recover(from_list_tools=True)
+            await self._maybe_recover()
         snap = self._snapshot
         offset = 0
         cursor = request.params.cursor if request.params else None
@@ -483,7 +502,7 @@ class ToolRouter:
             snap = self._snapshot
         route = snap.routes.get(request.params.name)
         if route is None and self._degraded:
-            await self._maybe_recover(from_list_tools=False)
+            await self._maybe_recover()
             snap = self._snapshot
             route = snap.routes.get(request.params.name)
         if route is None:
